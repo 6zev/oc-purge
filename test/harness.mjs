@@ -26,6 +26,7 @@ export function makeHost({ options = {}, agentSystem = "You are a coding agent."
   const tools = [];
   const skills = [];
   const commands = [];
+  const prompts = [];
   const ctx = {
     options,
     app: { name: "opencode", version: "2.2.0", channel: "dev" },
@@ -48,6 +49,10 @@ export function makeHost({ options = {}, agentSystem = "You are a coding agent."
     },
     session: {
       hook: (name, cb) => add("session", name, cb),
+      prompt: async (input) => {
+        prompts.push(input);
+        return { data: { id: `inbox_${prompts.length}` } };
+      },
     },
     tool: {
       transform: async (cb) => {
@@ -80,7 +85,7 @@ export function makeHost({ options = {}, agentSystem = "You are a coding agent."
     storage: { get: async () => undefined, set: async () => {}, remove: async () => {}, scan: async () => ({ entries: [] }) },
     experimental: {},
   };
-  return { ctx, fire, agents, tools, skills, commands };
+  return { ctx, fire, agents, tools, skills, commands, prompts };
 }
 
 export { Schema };
