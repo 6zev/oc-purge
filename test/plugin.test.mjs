@@ -11,7 +11,7 @@ process.env.OC_PURGE_HOME = path.resolve(".ocpurge-home-test");
 fs.rmSync(process.env.OC_PURGE_HOME, { recursive: true, force: true });
 
 const { makeHost } = await import("./harness.mjs");
-const plugin = (await import("../src/index.js")).default;
+const { default: plugin, modelRefOf } = await import("../src/index.js");
 const prompt = await import("../src/prompt.js");
 
 const boot = async (options = {}) => {
@@ -230,6 +230,88 @@ test("命令面板注册 5 个 /purge-*", async () => {
   const report = JSON.parse(String((await doctor.execute({ format: "json" }, { signal: {} })).content));
   const layer = report.layers.find((l) => l.id === "commands");
   assert.match(layer.detail, /5 commands/);
+  await cleanup();
+});
+
+test("/purge-* 命令通过 ctx.session.prompt 提交扁平参数", async () => {
+  const { host, cleanup } = await boot();
+  const cases = [
+    ["purge-status", /purge_status/],
+    ["purge-evidence", /purge_evidence/],
+    ["purge-release", /npm/],
+    ["purge-doctor", /purge_doctor/],
+    ["purge-replay", /purge_replay/],
+  ];
+  for (const [name, expected] of cases) {
+    const def = host.commands.find((c) => c.name === name);
+    assert.ok(def, `${name} 应注册`);
+    const before = host.prompts.length;
+    await def.execute({
+      sessionID: "ses_cmd",
+      prompt: { text: "extra-arg", files: [{ uri: "file:///tmp/a.txt" }] },
+      delivery: "queue",
+    });
+    assert.equal(host.prompts.length, before + 1, `${name} 必须调用一次 session.prompt`);
+    const p = host.prompts.at(-1);
+    assert.equal(p.sessionID, "ses_cmd");
+    assert.equal(p.delivery, "queue");
+    assert.equal(p.prompt, undefined, "不能传嵌套 prompt 对象（payload 是扁平的）");
+    assert.match(p.text, expected);
+    assert.match(p.text, /extra-arg/);
+    assert.deepEqual(p.files, [{ uri: "file:///tmp/a.txt" }]);
+  }
+  // 不带参数 / delivery 缺省时回退 steer，且不拼空参数段
+  const def = host.commands.find((c) => c.name === "purge-status");
+  await def.execute({ sessionID: "ses_cmd2", prompt: { text: "  " } });
+  const p = host.prompts.at(-1);
+  assert.equal(p.delivery, "steer");
+  assert.ok(!p.text.endsWith("\n\n"));
+  await cleanup();
+});
+
+test("modelRefOf 兼容 Model.Ref.id 与旧 modelID 字段", () => {
+  assert.equal(modelRefOf({ providerID: "opencode", id: "deepseek-v4.1-flash-free" }), "opencode/deepseek-v4.1-flash-free");
+  assert.equal(modelRefOf({ providerID: "deepseek", modelID: "deepseek-chat" }), "deepseek/deepseek-chat");
+  assert.equal(modelRefOf({ providerID: "openai" }), "openai/");
+  assert.equal(modelRefOf({ id: "solo" }), "/solo");
+  assert.equal(modelRefOf(undefined), "");
+  assert.equal(modelRefOf(null), "");
+});
+
+test("context hook 在 Model.Ref.id 格式下按 cardByModel 选卡并替换旧模型块", async () => {
+  const { host, cleanup } = await boot({
+    cardByModel: {
+      "opencode/deepseek-v4.1-flash-free": { card: "CARD_FOR_OPENCODE_DS" },
+      "anthropic/claude": { card: "CARD_FOR_CLAUDE" },
+    },
+  });
+  const baseEvent = () => ({
+    sessionID: "ses_model",
+    model: { providerID: "opencode", id: "deepseek-v4.1-flash-free" },
+    system: [{ type: "text", text: "host prompt" }],
+    messages: [],
+    options: {},
+    agent: "build",
+    tools: {},
+  });
+  const e1 = baseEvent();
+  await host.fire("session", "context", e1);
+  assert.match(e1.system[0].text, /CARD_FOR_OPENCODE_DS/);
+  assert.doesNotMatch(e1.system[0].text, /CARD_FOR_CLAUDE/);
+
+  // 同一 session 内切模型：宿主每次重建 event.system，插件按当前模型重贴
+  const e2 = baseEvent();
+  e2.model = { providerID: "anthropic", id: "claude-sonnet-5-5" };
+  await host.fire("session", "context", e2);
+  assert.match(e2.system[0].text, /CARD_FOR_CLAUDE/);
+  assert.doesNotMatch(e2.system[0].text, /CARD_FOR_OPENCODE_DS/);
+
+  // 未命中 cardByModel 的模型回退默认卡，不误用上一模型的卡
+  const e3 = baseEvent();
+  e3.model = { providerID: "openai", id: "gpt-x" };
+  await host.fire("session", "context", e3);
+  assert.doesNotMatch(e3.system[0].text, /CARD_FOR_CLAUDE/);
+  assert.doesNotMatch(e3.system[0].text, /CARD_FOR_OPENCODE_DS/);
   await cleanup();
 });
 

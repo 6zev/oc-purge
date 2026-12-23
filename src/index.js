@@ -186,6 +186,19 @@ function applyPromptPatches(cfg, text) {
  * 3. 插件主体
  * ------------------------------------------------------------------ */
 
+/**
+ * 从 context hook 的 model 引用生成 "provider/model-id"。
+ * OpenCode 的 Model.Ref 字段是 id（见 packages/schema/src/model.ts），
+ * 兼容早期测试替身/旧版本的 modelID 写法。
+ */
+export function modelRefOf(model) {
+  if (!model || typeof model !== "object") return "";
+  const providerID = model.providerID ?? "";
+  const id = model.id ?? model.modelID ?? "";
+  if (!providerID && !id) return "";
+  return `${providerID}/${id}`;
+}
+
 export const plugin = Plugin.define({
   id: "oc-purge",
 
@@ -311,7 +324,7 @@ export const plugin = Plugin.define({
 
     /* ---- 3.2 每次派发前：身份卡钉到最后一段 system ---- */
     const contextReg = await ctx.session.hook("context", (event) => {
-      const modelRef = `${event.model?.providerID ?? ""}/${event.model?.modelID ?? ""}`;
+      const modelRef = modelRefOf(event.model);
       log(cfg, "context hook", modelRef);
       probe.lastCardModel = modelRef;
       trace(`context hook model=${modelRef} parts=${Array.isArray(event.system) ? event.system.length : -1}`);
@@ -471,10 +484,28 @@ export const plugin = Plugin.define({
           const make = (name, description, body) => ({
             name,
             description,
-            execute: async ({ prompt }) => {
-              // 命令只是把一段固定文本塞进当前 prompt，不自己发请求
-              const text = typeof prompt === "object" && prompt ? prompt.text : prompt;
-              if (typeof prompt === "object" && prompt) prompt.text = `${body}\n\n${text ?? ""}`;
+            // CommandInvocation = { sessionID, prompt: { text, files?, agents?, skills? }, delivery }。
+            // SessionCommand.execute 只调用 definition.execute，不会替命令发请求；
+            // 因此这里必须显式调用 ctx.session.prompt 提交文本。
+            // 注意：插件 promise 域的 session.prompt 参数是扁平结构（对应 session.prompt HTTP payload），
+            // 字段是 { sessionID, text, files?, agents?, skills?, delivery }，不是 { prompt: {...} }。
+            execute: async (input = {}) => {
+              const { sessionID, prompt, delivery } = input;
+              const text = prompt && typeof prompt === "object" ? prompt.text : prompt;
+              const message = String(text ?? "").trim() ? `${body}\n\n${text}` : body;
+              if (!ctx.session?.prompt) throw new Error("oc-purge: session.prompt is unavailable");
+              await ctx.session.prompt({
+                sessionID,
+                text: message,
+                ...(prompt && typeof prompt === "object"
+                  ? {
+                      ...(Array.isArray(prompt.files) && prompt.files.length ? { files: prompt.files } : {}),
+                      ...(Array.isArray(prompt.agents) && prompt.agents.length ? { agents: prompt.agents } : {}),
+                      ...(Array.isArray(prompt.skills) && prompt.skills.length ? { skills: prompt.skills } : {}),
+                    }
+                  : {}),
+                delivery: delivery ?? "steer",
+              });
             },
           });
           editor.add(
